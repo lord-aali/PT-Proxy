@@ -15,6 +15,7 @@ import (
 
 	"github.com/lord-aali/PT-Proxy/common/dualbind"
 	"github.com/lord-aali/PT-Proxy/common/ptlog"
+	"github.com/lord-aali/PT-Proxy/common/service"
 	"github.com/lord-aali/PT-Proxy/ftp/common"
 )
 
@@ -430,8 +431,9 @@ type tcpUpstream struct {
 }
 
 var (
-	tcpUpMu sync.RWMutex
-	tcpUps  = make(map[string]*tcpUpstream)
+	tcpUpMu      sync.RWMutex
+	tcpUps       = make(map[string]*tcpUpstream)
+	fallbackOnce sync.Once
 	// Bytes that arrived before tcpDial published the conn. A second upload
 	// channel can deliver the SOCKS greeting while Dial is still in progress.
 	tcpPend = make(map[string][][]byte)
@@ -454,10 +456,16 @@ func tcpDial(token string, connID uint32, target string) (*tcpUpstream, error) {
 		return u, nil
 	}
 	tcpUpMu.Unlock()
-	if ext := strings.TrimSpace(cfgTarget); ext != "" {
-		target = ext
+	dial, err := service.DialAddr(cfgTarget, target)
+	if err != nil {
+		return nil, fmt.Errorf("dial %q: %w", target, err)
 	}
-	conn, err := net.DialTimeout("tcp", target, 10*time.Second)
+	if service.Placeholder(cfgTarget) && service.Placeholder(target) {
+		fallbackOnce.Do(func() {
+			lg.Info("forward target is not set; dialing the only local service", dial)
+		})
+	}
+	conn, err := net.DialTimeout("tcp", dial, 10*time.Second)
 	if err != nil {
 		tcpUpMu.Lock()
 		delete(tcpPend, key)
@@ -488,7 +496,7 @@ func tcpDial(token string, connID uint32, target string) (*tcpUpstream, error) {
 		tcpRemove(key)
 		return nil, werr
 	}
-	lg.Info(fmt.Sprintf("[tcp %s] → %s", key, target))
+	lg.Info(fmt.Sprintf("[tcp %s] → %s", key, dial))
 	go pumpTCP(u)
 	return u, nil
 }
@@ -567,8 +575,8 @@ func udpGetOrCreate(token string, connID uint32) (*udpUpstream, error) {
 		return nil, err
 	}
 	u := &udpUpstream{key: key, token: token, connID: connID, conn: conn}
-	if ext := strings.TrimSpace(cfgTarget); ext != "" {
-		dst, err := net.ResolveUDPAddr("udp", ext)
+	if !service.Placeholder(cfgTarget) {
+		dst, err := net.ResolveUDPAddr("udp", strings.TrimSpace(cfgTarget))
 		if err != nil {
 			conn.Close()
 			return nil, err
@@ -641,7 +649,7 @@ func processFrame(token string, f *common.Frame) {
 			return
 		}
 		if _, err := tcpDial(token, f.ConnID, target); err != nil {
-			lg.Error(fmt.Sprintf("[tcp %s] dial %s: %v", key, target, err))
+			lg.Error(fmt.Sprintf("[tcp %s] %v", key, err))
 			writeDown(token, []*common.Frame{{ConnID: f.ConnID, Type: common.TypeClose}})
 		}
 	case common.TypeData:
@@ -1125,9 +1133,9 @@ func ftpRunReverse(token, listen string) {
 			id = sess.revConnID.Add(1)
 		}
 		go func(c net.Conn, id uint32) {
-			defer c.Close()
 			writeDown(token, []*common.Frame{{ConnID: id, Type: common.TypeReverseOpen}})
 			if _, err := tcpAttach(token, id, c); err != nil {
+				c.Close()
 				lg.Error("reverse tcp:", err)
 			}
 		}(c, id)

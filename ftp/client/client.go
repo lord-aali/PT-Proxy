@@ -551,7 +551,14 @@ func dispatch(f *common.Frame) {
 	case common.TypeHBAck:
 		lastHBAck.Store(time.Now().UnixNano())
 	case common.TypeReverseOpen:
-		go handleReverseOpen(f.ConnID)
+		if cfgReverse == "" {
+			return
+		}
+		// Register before dialing so download data that follows ReverseOpen
+		// is queued instead of dropped.
+		vc := newTCPVConn(f.ConnID)
+		registerTCP(vc)
+		go handleReverseOpen(vc)
 	}
 }
 
@@ -670,16 +677,16 @@ func decoyLoop(ctx context.Context) {
 
 // ─── SOCKS5 ───────────────────────────────────────────────────────────────────
 
-func handleReverseOpen(connID uint32) {
-	if cfgReverse == "" {
-		return
-	}
+func handleReverseOpen(vc *tcpVConn) {
 	c, err := net.Dial("tcp", cfgReverse)
 	if err != nil {
+		unregisterTCP(vc.id)
 		lg.Error("reverse dial:", err)
+		sendNow(&common.Frame{ConnID: vc.id, Type: common.TypeClose})
 		return
 	}
-	pipeExisting(c, connID, "", false)
+	defer c.Close()
+	pipeOn(c, vc, "", false)
 }
 
 func serveTCPForward(ctx context.Context, addr string) error {
@@ -846,6 +853,11 @@ func pipeTCP(conn net.Conn, target string, socksReply bool) {
 func pipeExisting(conn net.Conn, connID uint32, target string, socksReply bool) {
 	vc := newTCPVConn(connID)
 	registerTCP(vc)
+	pipeOn(conn, vc, target, socksReply)
+}
+
+func pipeOn(conn net.Conn, vc *tcpVConn, target string, socksReply bool) {
+	connID := vc.id
 	defer unregisterTCP(connID)
 
 	if target != "" {

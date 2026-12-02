@@ -47,6 +47,13 @@ func Lookup(tag string) (*Entry, bool) {
 	return e, ok
 }
 
+// Unregister removes a tag. Tests use it to avoid leaking the process-wide table.
+func Unregister(tag string) {
+	mu.Lock()
+	delete(byTag, strings.TrimSpace(tag))
+	mu.Unlock()
+}
+
 func AutoTag(kind, listen string) string {
 	if _, port, err := net.SplitHostPort(strings.TrimSpace(listen)); err == nil && port != "" && port != "0" {
 		return kind + "-" + port

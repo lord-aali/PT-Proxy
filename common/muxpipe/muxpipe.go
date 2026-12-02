@@ -8,6 +8,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/lord-aali/PT-Proxy/common/service"
 	"github.com/xtaci/smux"
 )
 
@@ -206,20 +207,25 @@ func handleServerStream(sess *smux.Session, st *smux.Stream, target string, skip
 	}
 	switch kind[0] {
 	case KindTCP:
-		if target == "" {
+		dial, err := service.DialAddr(target, "")
+		if err != nil {
 			return
 		}
-		remote, err := net.Dial("tcp", target)
+		remote, err := net.Dial("tcp", dial)
 		if err != nil {
 			return
 		}
 		defer remote.Close()
 		Copy(st, remote)
 	case KindUDP:
-		if target == "" || skipUDP {
+		if skipUDP {
 			return
 		}
-		relayUDP(st, target, udpConn)
+		dial, err := service.DialAddr(target, "")
+		if err != nil {
+			return
+		}
+		relayUDP(st, dial, udpConn)
 	case KindRevBind:
 		listen, err := readString(st)
 		if err != nil {

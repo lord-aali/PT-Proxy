@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/lord-aali/PT-Proxy/common/dualbind"
+	"github.com/lord-aali/PT-Proxy/common/service"
 )
 
 type ServerConfig struct {
@@ -108,12 +109,15 @@ func (e *Engine) handleServer(fr Frame) {
 	case TypePad:
 		return
 	case TypeOpenTCP:
-		dialAddr := string(fr.Data)
-		if e.cfg.Target != "" {
-			dialAddr = e.cfg.Target
+		dialAddr, err := service.DialAddr(e.cfg.Target, string(fr.Data))
+		if err != nil {
+			log.Printf("forward dial: %v", err)
+			_ = e.write(Frame{Type: TypeClose, ConnID: fr.ConnID})
+			return
 		}
 		c, err := net.DialTimeout("tcp", dialAddr, 30*time.Second)
 		if err != nil {
+			log.Printf("forward dial %s: %v", dialAddr, err)
 			_ = e.write(Frame{Type: TypeClose, ConnID: fr.ConnID})
 			return
 		}
@@ -126,9 +130,11 @@ func (e *Engine) handleServer(fr Frame) {
 			_ = e.write(Frame{Type: TypeClose, ConnID: fr.ConnID})
 			return
 		}
-		dialAddr := string(fr.Data)
-		if e.cfg.Target != "" {
-			dialAddr = e.cfg.Target
+		dialAddr, err := service.DialAddr(e.cfg.Target, string(fr.Data))
+		if err != nil {
+			log.Printf("forward dial: %v", err)
+			_ = e.write(Frame{Type: TypeClose, ConnID: fr.ConnID})
+			return
 		}
 		ua, err := net.ResolveUDPAddr("udp", dialAddr)
 		if err != nil {

@@ -12,6 +12,7 @@ import (
 	"github.com/lord-aali/PT-Proxy/carrier/adapter"
 	"github.com/lord-aali/PT-Proxy/carrier/core"
 	"github.com/lord-aali/PT-Proxy/common/dualbind"
+	"github.com/lord-aali/PT-Proxy/common/service"
 	"github.com/lord-aali/PT-Proxy/dpi/common"
 )
 
@@ -239,21 +240,30 @@ func (h *tunnelHandler) dispatchPlain(w http.ResponseWriter, decrypted []byte, s
 }
 
 func (h *tunnelHandler) handleConnect(w http.ResponseWriter, connID uint32, req *common.ConnectRequest, sessionID string, writeHTTP bool) {
-	dialAddr := req.Address
-	if ext := strings.TrimSpace(h.server.cfg.Target); ext != "" {
-		dialAddr = ext
-		if req.Network == "udp" && h.server.cfg.SkipUDP {
-			h.server.log.Error("http target is TCP-only; ignoring UDP")
-			if writeHTTP && w != nil {
-				w.Write([]byte(`{"status":"error","msg":"udp not supported in external mode"}`))
-			}
-			if sessionID != "" {
-				sess := h.server.getOrCreateSession(sessionID)
-				plain := common.BuildStreamHeader(common.MsgClose, connID, 0)
-				_ = sess.writeFrame(h.server.encryptor, plain)
-			}
-			return
+	if req.Network == "udp" && h.server.cfg.SkipUDP && !service.Placeholder(h.server.cfg.Target) {
+		h.server.log.Error("http target is TCP-only; ignoring UDP")
+		if writeHTTP && w != nil {
+			w.Write([]byte(`{"status":"error","msg":"udp not supported in external mode"}`))
 		}
+		if sessionID != "" {
+			sess := h.server.getOrCreateSession(sessionID)
+			plain := common.BuildStreamHeader(common.MsgClose, connID, 0)
+			_ = sess.writeFrame(h.server.encryptor, plain)
+		}
+		return
+	}
+	dialAddr, err := service.DialAddr(h.server.cfg.Target, req.Address)
+	if err != nil {
+		h.server.log.Error("Dial", req.Network, req.Address+":", err)
+		if writeHTTP && w != nil {
+			w.Write([]byte(`{"status":"error","msg":"connect failed"}`))
+		}
+		if sessionID != "" {
+			sess := h.server.getOrCreateSession(sessionID)
+			plain := common.BuildStreamHeader(common.MsgClose, connID, 0)
+			_ = sess.writeFrame(h.server.encryptor, plain)
+		}
+		return
 	}
 	dialer := &net.Dialer{Timeout: dialTimeout}
 	remote, err := dialer.Dial(req.Network, dialAddr)
