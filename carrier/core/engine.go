@@ -20,8 +20,10 @@ type ServerConfig struct {
 }
 
 type flow struct {
+	mu   sync.Mutex
 	conn net.Conn
 	udp  *net.UDPConn
+	pend [][]byte // TCP bytes that arrived before dial finished
 }
 
 func closeFlow(f *flow) {
@@ -45,12 +47,16 @@ type Engine struct {
 	cfg     ServerConfig
 	write   Writer
 	flows   map[uint32]*flow
+	early   map[uint32][][]byte // client TCP bytes that arrived before ReverseOpen
 	mu      sync.Mutex
 	revLn   net.Listener
 	revMu   sync.Mutex
 	nextRev atomic.Uint32
 	client  bool // when true, ReverseOpen dials ReverseAddr
 	revAddr string
+	// beforeDial, when set, runs at the start of a reverse dial. Tests use it
+	// to deliver bytes while the dial is still in progress.
+	beforeDial func()
 }
 
 func NewServerEngine(cfg ServerConfig, write Writer) *Engine {
@@ -63,6 +69,7 @@ func NewClientEngine(reverseAddr string, write Writer) *Engine {
 	return &Engine{
 		write:   write,
 		flows:   make(map[uint32]*flow),
+		early:   make(map[uint32][][]byte),
 		client:  true,
 		revAddr: reverseAddr,
 	}
@@ -85,11 +92,20 @@ func (e *Engine) Close() {
 
 func (e *Engine) unregister(id uint32) {
 	e.mu.Lock()
-	if f, ok := e.flows[id]; ok {
-		delete(e.flows, id)
-		closeFlow(f)
+	f := e.flows[id]
+	delete(e.flows, id)
+	if e.early != nil {
+		delete(e.early, id)
 	}
 	e.mu.Unlock()
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	closeFlow(f)
+	f.conn = nil
+	f.udp = nil
+	f.mu.Unlock()
 }
 
 // Handle processes one inbound frame. Safe for concurrent calls from multiple
@@ -151,17 +167,7 @@ func (e *Engine) handleServer(fr Frame) {
 		e.mu.Unlock()
 		go e.pumpUDP(fr.ConnID, c)
 	case TypeData:
-		e.mu.Lock()
-		f := e.flows[fr.ConnID]
-		e.mu.Unlock()
-		if f == nil {
-			return
-		}
-		if f.conn != nil {
-			_, _ = f.conn.Write(fr.Data)
-		} else if f.udp != nil {
-			_, _ = f.udp.Write(fr.Data)
-		}
+		e.deliverTCP(fr.ConnID, fr.Data)
 	case TypeClose:
 		e.unregister(fr.ConnID)
 	case TypeDNSReq:
@@ -194,28 +200,112 @@ func (e *Engine) handleClient(fr Frame) {
 		if e.revAddr == "" {
 			return
 		}
+		// Register before dialing. The peer can already be forwarding the
+		// SOCKS greeting; queue it instead of dropping it.
+		e.mu.Lock()
+		f := &flow{}
+		if e.early != nil {
+			f.pend = e.early[fr.ConnID]
+			delete(e.early, fr.ConnID)
+		}
+		e.flows[fr.ConnID] = f
+		e.mu.Unlock()
 		go e.dialReverse(fr.ConnID)
 	case TypeData:
-		e.mu.Lock()
-		f := e.flows[fr.ConnID]
-		e.mu.Unlock()
-		if f != nil && f.conn != nil {
-			_, _ = f.conn.Write(fr.Data)
-		}
+		e.deliverTCP(fr.ConnID, fr.Data)
 	case TypeClose:
 		e.unregister(fr.ConnID)
 	}
 }
 
-func (e *Engine) dialReverse(id uint32) {
-	c, err := net.DialTimeout("tcp", e.revAddr, 30*time.Second)
-	if err != nil {
-		_ = e.write(Frame{Type: TypeClose, ConnID: id})
+func (e *Engine) deliverTCP(id uint32, data []byte) {
+	if len(data) == 0 {
 		return
 	}
 	e.mu.Lock()
-	e.flows[id] = &flow{conn: c}
+	f := e.flows[id]
+	if f == nil {
+		if e.client && e.early != nil {
+			e.queueEarlyLocked(id, data)
+		}
+		e.mu.Unlock()
+		return
+	}
 	e.mu.Unlock()
+
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.conn != nil {
+		_, _ = f.conn.Write(data)
+		return
+	}
+	if f.udp != nil {
+		_, _ = f.udp.Write(data)
+		return
+	}
+	e.appendPendLocked(f, data)
+}
+
+func (e *Engine) queueEarlyLocked(id uint32, data []byte) {
+	bufs := e.early[id]
+	n := 0
+	for _, b := range bufs {
+		n += len(b)
+	}
+	if n+len(data) > 256*1024 || len(bufs) >= 64 {
+		return
+	}
+	e.early[id] = append(bufs, append([]byte(nil), data...))
+}
+
+func (e *Engine) appendPendLocked(f *flow, data []byte) {
+	n := 0
+	for _, b := range f.pend {
+		n += len(b)
+	}
+	if n+len(data) > 256*1024 || len(f.pend) >= 64 {
+		return
+	}
+	f.pend = append(f.pend, append([]byte(nil), data...))
+}
+
+func (e *Engine) dialReverse(id uint32) {
+	if e.beforeDial != nil {
+		e.beforeDial()
+	}
+	c, err := net.DialTimeout("tcp", e.revAddr, 30*time.Second)
+	if err != nil {
+		_ = e.write(Frame{Type: TypeClose, ConnID: id})
+		e.unregister(id)
+		return
+	}
+	e.mu.Lock()
+	f := e.flows[id]
+	e.mu.Unlock()
+	if f == nil {
+		c.Close()
+		return
+	}
+	f.mu.Lock()
+	if f.conn != nil {
+		f.mu.Unlock()
+		c.Close()
+		return
+	}
+	f.conn = c
+	pend := f.pend
+	f.pend = nil
+	var werr error
+	for _, p := range pend {
+		if _, werr = c.Write(p); werr != nil {
+			break
+		}
+	}
+	f.mu.Unlock()
+	if werr != nil {
+		e.unregister(id)
+		return
+	}
 	e.pumpTCP(id, c)
 }
 
